@@ -22,7 +22,10 @@ import {
 	type RebuildSignals,
 	detectRebuildSignals,
 	hasDocker,
+	type ContainerSurvey,
 	readContainerBaseVersion,
+	removeContainer,
+	surveyContainer,
 	volumeCreate,
 } from '../lib/docker.js'
 import { readEnvFile, setEnvVar, uncommentEnvVar, unsetEnvVar } from '../lib/env-file.js'
@@ -217,7 +220,7 @@ async function runInitialize(context: Context): Promise<number> {
 
 	const image = describeBaseImage(resolveBaseImage(devcontainerDir, env))
 	const signals = detectRebuildSignals({ hostKind, projectDir, devcontainerDir, logger })
-	const start = startMode({ signals, image })
+	let start = startMode({ signals, image })
 	logger.trace({ kind: 'decide', name: 'baseImageTag', value: baseImageTag(version, projectId), why: 'resolved' })
 
 	// Temps 1. What is true before any work, and what the next few minutes hold.
@@ -250,7 +253,7 @@ async function runInitialize(context: Context): Promise<number> {
 	// morning on a container two patch versions behind the pin the panel named.
 	// The fact belongs here, under the panel it corrects; the question it raises
 	// waits for the interactive block, which is where `ask` exists.
-	const drift = baseVersionDrift(image, signals)
+	let drift = baseVersionDrift(image, signals)
 	if (drift !== null) {
 		logger.log(`${MARK_WARN} ${driftLine(drift)}`)
 		logger.trace({ kind: 'decide', name: 'BASE_VERSION_DRIFT', value: drift.running, why: `tree pins ${drift.pinned}` })
@@ -317,31 +320,45 @@ async function runInitialize(context: Context): Promise<number> {
 		})
 
 	try {
-		// Asked before anything else here. If the answer is yes this boot is over,
-		// and there is no sense prompting for a Claude mode or spawning a daemon
-		// for a container that is about to be replaced. Deliberately not hung off
+		// Asked before anything else here: a yes turns this reopen into a rebuild,
+		// and the panel and closing line that follow have to say so. Deliberately not hung off
 		// `promptedClaudeMode`: that flag means "first run", and a drift is the
 		// opposite — it takes an existing container to have one.
-		if (drift !== null && !dryRun) {
+		if (drift !== null && !dryRun && signals.containerId !== null) {
+			const containerId = signals.containerId
+			// Deleting is what this answer does, so the screen says what goes and
+			// what stays before asking — read off the real container, not a list
+			// someone has to keep in step with the compose file.
+			driftWarning(logger, drift, containerId, surveyContainer(containerId))
 			const answer = (await ask(`  ${driftQuestion(drift)} `)).trim().toLowerCase()
 			if (answer === 'y' || answer === 'yes') {
 				// The answer echoes on the prompt line. Only this branch needs the
 				// blank: everything the other one leads to opens with one of its own
 				// (promptClaudeMode, or titledBlock when the flag already exists).
 				logger.log('')
-				// Non-zero is the whole mechanism: VS Code runs this as
-				// initializeCommand and a non-zero exit cancels the open — measured,
-				// once, with no retry. So this exit *is* the hand-back, and the CLI
-				// never has to stop or delete anything itself. The message says the
-				// error is coming, because the user is about to see one and it is
-				// this refusal rather than a fault.
-				logger.error(`${MARK_WARN} Stopping so VS Code can rebuild - the container runs base ${drift.running}, not ${drift.pinned}.`)
-				logger.error('    VS Code will report a failed initializeCommand. That is this refusal, not a fault.')
-				logger.error('    Run "Dev Containers: Rebuild Container" from the Command Palette.')
-				// Literal, like the two refusals in initialize() above: importing
-				// EXIT_FAILURE from cli.ts would close a cycle, since cli.ts imports
-				// this module.
-				return 1
+				logger.log(`${MARK_STEP} Deleting container ${containerId} - volumes are kept`)
+				const seconds = removeContainer(containerId)
+				if (seconds === null) {
+					// Carrying on would reopen a container Docker may be halfway
+					// through deleting. Non-zero makes VS Code cancel the open —
+					// measured on Dev Containers 0.459.1 — and the manual Rebuild
+					// is the way left.
+					logger.error(`${MARK_WARN} Could not delete container ${containerId}, so the open stops here.`)
+					logger.error('    VS Code will report a failed initializeCommand. That is this stop, not a fault.')
+					logger.error('    Run "Dev Containers: Rebuild Container" from the Command Palette.')
+					// Literal, like the two refusals in initialize() above: importing
+					// EXIT_FAILURE from cli.ts would close a cycle, since cli.ts imports
+					// this module.
+					return 1
+				}
+				logger.log(`${MARK_OK} Deleted in ${seconds.toFixed(1)} s`)
+				logger.trace({ kind: 'decide', name: 'BASE_VERSION_DRIFT', value: 'rebuild', why: `deleted ${containerId}` })
+				// VS Code runs initializeCommand before it looks for the container
+				// (devContainersSpecCLI.js, 0.459.1): finding none, it builds one from
+				// the pin. So from here this boot is a rebuild, and nothing drifts.
+				start = startMode({ signals: { requested: true, containerId: null }, image })
+				drift = null
+				logger.log(`${MARK_STEP} ${start.consequence}`)
 			}
 		}
 
@@ -858,7 +875,33 @@ function driftLine(drift: BaseDrift): string {
  * cancelled open they did not ask for.
  */
 function driftQuestion(drift: BaseDrift): string {
-	return `Rebuild the container to adopt ${drift.pinned}? [y/N]`
+	return `Delete this container and rebuild on ${drift.pinned}? [y/N]`
+}
+
+/**
+ * What a yes destroys and what it keeps, drawn before the question.
+ *
+ * The kept list is the container's own mounts. When Docker will not describe
+ * the container, the block says so instead of guessing which volumes exist.
+ */
+function driftWarning(logger: Logger, drift: BaseDrift, containerId: string, survey: ContainerSurvey | null): void {
+	const pad = ' '.repeat(13)
+	logger.log('')
+	logger.log(`  Rebuilding deletes the current container, then VS Code builds a new one on ${drift.pinned}.`)
+	logger.log(`    deleted  ${survey === null ? containerId : `${survey.name} (${containerId})`} and everything written`)
+	logger.log(`${pad}inside it: apt and npm -g installs, files outside the mounts below,`)
+	logger.log(`${pad}running processes and open terminals`)
+	if (survey === null) {
+		logger.log('    kept     unknown - Docker did not describe the container; named volumes are never deleted')
+	} else {
+		const kept = survey.kept
+		if (kept.length === 0) logger.log('    kept     nothing - the container has no mounts')
+		for (let k = 0; k < kept.length; k++) {
+			const mount = kept[k]!
+			const what = mount.type === 'volume' ? `volume ${mount.source}` : 'host folder'
+			logger.log(`${k === 0 ? '    kept     ' : pad}${mount.destination} (${what})`)
+		}
+	}
 }
 
 interface StartMode {

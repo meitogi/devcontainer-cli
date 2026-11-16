@@ -173,6 +173,59 @@ export function readContainerBaseVersion(containerId: string): string | null {
 	return version.length === 0 ? null : version
 }
 
+/** What a container is called and what outlives it — the facts a delete prompt must name. */
+export interface ContainerSurvey {
+	/** Compose's name for it, without Docker's leading slash. */
+	name: string
+	/** Mount points whose data is outside the container, so `rm` without `-v` keeps it. */
+	kept: { destination: string; source: string; type: 'bind' | 'volume' }[]
+}
+
+/**
+ * Name and surviving mounts of a container, or null when Docker will not say.
+ *
+ * Only bind mounts and named volumes are listed: those are what `docker rm`
+ * without `-v` leaves in place. An anonymous volume survives too, but nothing
+ * reattaches it to the next container, so to the user it is lost.
+ */
+export function surveyContainer(containerId: string): ContainerSurvey | null {
+	const captured = runCapture(['docker', 'inspect', '--format', '{{.Name}} {{json .Mounts}}', containerId])
+	if (captured === null) return null
+	// Split at the first space: Docker names are [a-zA-Z0-9_.-] only.
+	const space = captured.indexOf(' ')
+	if (space === -1) return null
+	let mounts: unknown
+	try {
+		mounts = JSON.parse(captured.slice(space + 1))
+	} catch {
+		return null
+	}
+	const kept: ContainerSurvey['kept'] = []
+	if (Array.isArray(mounts)) {
+		for (const mount of mounts as { Type?: string; Name?: string; Source?: string; Destination?: string }[]) {
+			const { Type: type, Name: name, Destination: destination } = mount
+			if (destination === undefined) continue
+			if (type === 'bind') kept.push({ destination, source: mount.Source ?? '', type: 'bind' })
+			// A named volume has a name that is not a 64-hex anonymous id.
+			else if (type === 'volume' && name !== undefined && !/^[0-9a-f]{64}$/.test(name))
+				kept.push({ destination, source: name, type: 'volume' })
+		}
+	}
+	return { name: captured.slice(0, space).trim().replace(/^\//, ''), kept }
+}
+
+/**
+ * `docker rm -f` on one container, never with `-v`: named volumes hold the
+ * Claude sessions and credentials and must outlive it. Synchronous, so it waits
+ * as long as Docker takes — VS Code's own removal gives up after about six
+ * seconds on a large writable layer. Returns the seconds it took, or null.
+ */
+export function removeContainer(containerId: string): number | null {
+	const startedAt = Date.now()
+	if (runCapture(['docker', 'rm', '-f', containerId]) === null) return null
+	return (Date.now() - startedAt) / 1000
+}
+
 /**
  * `claude-devcontainer-base:<cc-version>-<project-id>` — the legacy local tag.
  *

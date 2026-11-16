@@ -752,6 +752,10 @@ interface DockerStub {
 	inspectFails?: boolean
 	/** Non-zero from `docker image inspect`: the base is not on this host yet. */
 	imageMissing?: boolean
+	/** What `docker inspect --format '{{.Name}} {{json .Mounts}}'` prints. */
+	survey?: string
+	/** Non-zero from `docker rm`. */
+	rmFails?: boolean
 }
 
 async function withDockerStub<T>(stub: DockerStub, fn: (trace: () => string) => Promise<T>): Promise<T> {
@@ -764,7 +768,10 @@ async function withDockerStub<T>(stub: DockerStub, fn: (trace: () => string) => 
 printf '%s\\n' "$*" >> ${JSON.stringify(tracePath)}
 case "$1" in
   ps) printf '%s\\n' ${JSON.stringify(stub.containerId ?? '')} ;;
-  inspect) printf '%s\\n' ${JSON.stringify(stub.label ?? '')}; exit ${stub.inspectFails === true ? 1 : 0} ;;
+  inspect)
+    if [[ "$*" == *Mounts* ]]; then printf '%s\\n' ${JSON.stringify(stub.survey ?? '')}; exit ${stub.survey === undefined ? 1 : 0}; fi
+    printf '%s\\n' ${JSON.stringify(stub.label ?? '')}; exit ${stub.inspectFails === true ? 1 : 0} ;;
+  rm) exit ${stub.rmFails === true ? 1 : 0} ;;
   image) exit ${stub.imageMissing === true ? 1 : 0} ;;
 esac
 exit 0
@@ -957,19 +964,25 @@ test('no container, no drift — there is nothing running to disagree with the p
 	}
 })
 
-test('drift, answered yes: the run refuses, non-zero, and says the error is the refusal', async () => {
-	// The hand-back mechanism, measured on 2026-10-06 against Dev Containers
-	// 0.459.1: a non-zero initializeCommand makes `devContainersSpecCLI.js up`
-	// fail outright — once, no retry — before any container work happens. So this
-	// exit IS the rebuild request, and the CLI never stops or removes anything.
+const SURVEY =
+	'/devcontainer-tools-app-1 [{"Type":"bind","Source":"/Users/me/dev/project","Destination":"/workspace"},' +
+	'{"Type":"volume","Name":"claude-config","Destination":"/home/node/.claude"},' +
+	'{"Type":"volume","Name":"' + 'a'.repeat(64) + '","Destination":"/var/lib/anon"}]'
+
+test('drift, answered yes: the container is deleted, volumes kept, and the boot carries on as a rebuild', async () => {
+	// VS Code runs initializeCommand before it looks for the container
+	// (devContainersSpecCLI.js, Dev Containers 0.459.1): with it deleted here, the
+	// open that follows finds none and builds one from the pin.
 	const { projectDir, devcontainerDir, cleanup } = fixture()
+	let trace = ''
 	const capture = captured()
-	const ask = answering('y')
+	// The drift question, then the Claude mode, then the Enter that hands over.
+	const ask = answering('y', '2', '')
 	try {
 		pinBaseImage(devcontainerDir)
-		const code = await withDockerStub({ containerId: 'c0ffee123456', label: '1.7.1' }, () =>
-			withoutAmbientPin(() =>
-				initialize({
+		const code = await withDockerStub({ containerId: 'c0ffee123456', label: '1.7.1', survey: SURVEY }, (readTrace) =>
+			withoutAmbientPin(async () => {
+				const result = await initialize({
 					devcontainerDir,
 					dryRun: false,
 					cwd: projectDir,
@@ -977,28 +990,61 @@ test('drift, answered yes: the run refuses, non-zero, and says the error is the 
 					ask,
 					probe: LINUX_PROBE,
 					...capture,
-				}),
-			),
+				})
+				trace = readTrace()
+				return result
+			}),
 		)
 
-		assert.equal(code, 1, 'the only non-zero this command returns from its body')
+		assert.equal(code, 0, 'a delete that worked hands over to VS Code')
 		const screen = capture.text()
-		// The question text is only in `asked`: `ask` is injected here, so nothing
-		// writes the prompt to the capture the way a real readline would.
-		assert.match(screen, /^\[!\] Stopping so VS Code can rebuild - the container runs base 1\.7\.1, not 1\.8\.0\.$/m)
-		// The user is about to see a failed-initializeCommand error; saying so is
-		// the difference between a refusal and a crash.
-		assert.match(screen, /VS Code will report a failed initializeCommand\. That is this refusal, not a fault\./)
-		assert.match(screen, /Dev Containers: Rebuild Container/)
-		// Nothing past the refusal ran: no closing verdict, no Claude-mode prompt,
-		// no hand-over sentence for a boot that is not happening.
-		assert.doesNotMatch(screen, /^ready, /m)
-		assert.doesNotMatch(screen, /VS Code is (building|reopening)/)
-		assert.deepEqual(
-			ask.asked.map((question) => question.trim()),
-			['Rebuild the container to adopt 1.8.0? [y/N]'],
-			'the question defaults to no, and nothing was asked after it',
+		// The warning names what goes and what stays, before the question.
+		assert.match(screen, /^ {4}deleted {2}devcontainer-tools-app-1 \(c0ffee123456\) and everything written$/m)
+		assert.match(screen, /^ {4}kept {5}\/workspace \(host folder\)$/m)
+		assert.match(screen, /^ {13}\/home\/node\/\.claude \(volume claude-config\)$/m)
+		assert.doesNotMatch(screen, /\/var\/lib\/anon/, 'an anonymous volume is not reattached, so it is not listed as kept')
+		assert.equal(ask.asked[0]?.trim(), 'Delete this container and rebuild on 1.8.0? [y/N]')
+		// Exactly one rm, on that container, and never with -v.
+		assert.deepEqual(trace.split('\n').filter((line) => line.startsWith('rm ')), ['rm -f c0ffee123456'])
+		assert.match(screen, /^\[\+\] Deleted in \d+\.\d s$/m)
+		// From here the boot is a rebuild: nothing drifts, and the closing says a build follows.
+		assert.doesNotMatch(screen, /Rebuild Container to adopt/)
+		assert.doesNotMatch(screen, /base version pin/)
+		assert.match(screen, /VS Code is building the container/)
+		assert.doesNotMatch(screen, /VS Code is reopening/)
+	} finally {
+		cleanup()
+	}
+})
+
+test('drift, answered yes but the delete fails: the open stops and names the manual Rebuild', async () => {
+	const { projectDir, devcontainerDir, cleanup } = fixture()
+	const capture = captured()
+	const ask = answering('y')
+	try {
+		pinBaseImage(devcontainerDir)
+		const code = await withDockerStub(
+			{ containerId: 'c0ffee123456', label: '1.7.1', survey: SURVEY, rmFails: true },
+			() =>
+				withoutAmbientPin(() =>
+					initialize({
+						devcontainerDir,
+						dryRun: false,
+						cwd: projectDir,
+						input: TTY_STDIN(),
+						ask,
+						probe: LINUX_PROBE,
+						...capture,
+					}),
+				),
 		)
+
+		assert.equal(code, 1, 'reopening a half-deleted container is worse than stopping')
+		const screen = capture.text()
+		assert.match(screen, /^\[!\] Could not delete container c0ffee123456, so the open stops here\.$/m)
+		assert.match(screen, /Dev Containers: Rebuild Container/)
+		assert.doesNotMatch(screen, /^ready, /m)
+		assert.equal(ask.asked.length, 1, 'nothing was asked after it')
 	} finally {
 		cleanup()
 	}
@@ -1006,14 +1052,15 @@ test('drift, answered yes: the run refuses, non-zero, and says the error is the 
 
 test('drift, answered no: the run carries on and the verdict keeps the trace', async () => {
 	const { projectDir, devcontainerDir, cleanup } = fixture()
+	let trace = ''
 	const capture = captured()
 	// The drift question, then the Claude mode, then the Enter that hands over.
 	const ask = answering('n', '2', '')
 	try {
 		pinBaseImage(devcontainerDir)
-		const code = await withDockerStub({ containerId: 'c0ffee123456', label: '1.7.1' }, () =>
-			withoutAmbientPin(() =>
-				initialize({
+		const code = await withDockerStub({ containerId: 'c0ffee123456', label: '1.7.1' }, (readTrace) =>
+			withoutAmbientPin(async () => {
+				const result = await initialize({
 					devcontainerDir,
 					dryRun: false,
 					cwd: projectDir,
@@ -1021,8 +1068,10 @@ test('drift, answered no: the run carries on and the verdict keeps the trace', a
 					ask,
 					probe: LINUX_PROBE,
 					...capture,
-				}),
-			),
+				})
+				trace = readTrace()
+				return result
+			}),
 		)
 
 		assert.equal(code, 0)
@@ -1034,7 +1083,8 @@ test('drift, answered no: the run carries on and the verdict keeps the trace', a
 		// verdict names the drift rather than folding it into a count.
 		assert.match(screen, /^ready, 2 warnings: notify, base version$/m)
 		assert.match(screen, /^\[\+\] claude {7}reviewer$/m, 'and the rest of the run happened')
-		assert.match(ask.asked[0] ?? '', /Rebuild the container to adopt 1\.8\.0\?/)
+		assert.equal(ask.asked[0]?.trim(), 'Delete this container and rebuild on 1.8.0? [y/N]')
+		assert.doesNotMatch(trace, /^rm /m, 'no is the default and deletes nothing')
 		assert.equal(ask.asked.length, 3, 'drift, then Claude mode, then the hand-over pause')
 	} finally {
 		cleanup()
@@ -1045,13 +1095,14 @@ test('drift under --dry-run: reported, never asked, never fatal', async () => {
 	// A dry run reports every decision and writes nothing. Blocking on a question
 	// or refusing would make it do something, which is the one thing it must not.
 	const { projectDir, devcontainerDir, cleanup } = fixture()
+	let trace = ''
 	const capture = captured()
 	const ask = answering('')
 	try {
 		pinBaseImage(devcontainerDir)
-		const code = await withDockerStub({ containerId: 'c0ffee123456', label: '1.7.1' }, () =>
-			withoutAmbientPin(() =>
-				initialize({
+		const code = await withDockerStub({ containerId: 'c0ffee123456', label: '1.7.1' }, (readTrace) =>
+			withoutAmbientPin(async () => {
+				const result = await initialize({
 					devcontainerDir,
 					dryRun: true,
 					cwd: projectDir,
@@ -1059,14 +1110,17 @@ test('drift under --dry-run: reported, never asked, never fatal', async () => {
 					ask,
 					probe: LINUX_PROBE,
 					...capture,
-				}),
-			),
+				})
+				trace = readTrace()
+				return result
+			}),
 		)
 		assert.equal(code, 0)
 		const screen = capture.text()
 		assert.match(screen, /^\[!\] the container runs base 1\.7\.1, but this tree pins 1\.8\.0$/m)
 		assert.match(screen, /^\[!\] base version pin 1\.8\.0, running 1\.7\.1$/m)
-		for (const question of ask.asked) assert.doesNotMatch(question, /Rebuild the container/)
+		for (const question of ask.asked) assert.doesNotMatch(question, /rebuild on/)
+		assert.doesNotMatch(trace, /^rm /m)
 	} finally {
 		cleanup()
 	}
