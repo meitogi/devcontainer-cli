@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -8,6 +8,11 @@ import {
 	readStitchuCustomizations,
 	stripJsonComments,
 } from '../src/lib/devcontainer-json.js'
+
+// Every temp dir of this file, removed when its process exits.
+const made: string[] = []
+process.on('exit', () => { for (const dir of made) rmSync(dir, { recursive: true, force: true }) })
+const tempDir = (prefix: string): string => { const dir = mkdtempSync(join(tmpdir(), prefix)) ; made.push(dir) ; return dir }
 
 test('strips // comments but keeps line count', () => {
 	const source = '{\n  // a comment\n  "a": 1\n}\n'
@@ -29,7 +34,7 @@ test('an escaped quote does not end the string early', () => {
 })
 
 function writeConfig(body: string): string {
-	const dir = mkdtempSync(join(tmpdir(), 'devc-json-'))
+	const dir = tempDir('devc-json-')
 	const file = join(dir, 'devcontainer.json')
 	writeFileSync(file, body, 'utf8')
 	return file

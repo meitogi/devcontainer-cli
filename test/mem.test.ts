@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -8,6 +8,11 @@ import { mem } from '../src/commands/mem.js'
 import { classify, collect, type MemSnapshot } from '../src/lib/mem-collect.js'
 import { render } from '../src/lib/mem-render.js'
 import { PACKAGE_ROOT } from '../src/lib/version.js'
+
+// Every temp dir of this file, removed when its process exits.
+const made: string[] = []
+process.on('exit', () => { for (const dir of made) rmSync(dir, { recursive: true, force: true }) })
+const tempDir = (prefix: string): string => { const dir = mkdtempSync(join(tmpdir(), prefix)) ; made.push(dir) ; return dir }
 
 const VSCODE = '/vscode/vscode-server/bin/linux-arm64/4fe60c8b/node'
 const BOOT = '/vscode/vscode-server/bin/linux-arm64/4fe60c8b/out/bootstrap-fork'
@@ -38,7 +43,7 @@ test('classify names the processes ps shows as MainThread', () => {
 })
 
 function fakeRoots(): { proc: string; cgroup: string } {
-	const root = mkdtempSync(join(tmpdir(), 'devc-mem-'))
+	const root = tempDir('devc-mem-')
 	const proc = join(root, 'proc')
 	const cgroup = join(root, 'cgroup')
 	mkdirSync(cgroup, { recursive: true })
@@ -114,7 +119,7 @@ test('render shows each group with its size and the change since the baseline', 
 
 test('host path: the collector runs through docker exec and streams its snapshots back', async () => {
 	// A stand-in docker that drops `exec -i <id>` and runs the rest locally.
-	const bin = mkdtempSync(join(tmpdir(), 'devc-mem-bin-'))
+	const bin = tempDir('devc-mem-bin-')
 	const argsFile = join(bin, 'args')
 	writeFileSync(join(bin, 'docker'), `#!/bin/sh\necho "$@" > ${argsFile}\nshift 3\nexec "$@"\n`)
 	chmodSync(join(bin, 'docker'), 0o755)

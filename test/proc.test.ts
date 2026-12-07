@@ -2,9 +2,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { CommandFailed } from '../src/lib/logger.js'
 import { PROXY_VARS, run, scrubEnv, tailFile } from '../src/lib/proc.js'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+
+// Every temp dir of this file, removed when its process exits.
+const made: string[] = []
+process.on('exit', () => { for (const dir of made) rmSync(dir, { recursive: true, force: true }) })
+const tempDir = (prefix: string): string => { const dir = mkdtempSync(join(tmpdir(), prefix)) ; made.push(dir) ; return dir }
 
 test('scrubEnv removes every proxy variable in both cases', () => {
 	const base = {
@@ -80,7 +85,7 @@ test('run applies unsetEnv to the child environment', async () => {
 })
 
 test('tailFile returns the last N lines and tolerates a missing file', () => {
-	const dir = mkdtempSync(join(tmpdir(), 'devc-tail-'))
+	const dir = tempDir('devc-tail-')
 	const file = join(dir, 'build.log')
 	writeFileSync(file, 'a\nb\nc\nd\n', 'utf8')
 	assert.deepEqual(tailFile(file, 2), ['c', 'd'])
