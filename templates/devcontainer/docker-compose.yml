@@ -56,6 +56,15 @@ services:
       # mitmproxy binary is baked into the image (/opt/mitmproxy/) — this volume only holds the CA.
       # Mounted in both modes — empty in basic, contains mitmproxy-ca-cert.pem in strict.
       - mitmproxy:/var/lib/mitmproxy
+      # The general level: one volume shared by every devcontainer of this
+      # host (CLAUDE.md, rules, skills, memory), plugged into ~/.claude at
+      # start. Read-only unless .env says CLAUDE_GENERAL=rw ; `devc initialize`
+      # derives the two variables from that key, and `off` swaps in a private
+      # empty volume. For a project that must never write, replace the
+      # variable by a literal `ro`.
+      - claude-general:/opt/claude-general:${CLAUDE_GENERAL_MODE:-ro}
+      # This project's auto memory, one directory per repository.
+      - claude-memory:/opt/claude-memory
 
   # UniClaudeProxy sidecar — translates Anthropic Messages ⇄ Ollama-native and
   # converts <think> blocks into Anthropic-spec `thinking` content blocks so
@@ -107,3 +116,9 @@ volumes:
     external: true
   mitmproxy:
     name: mitmproxy-${DC_PROJECT:-{{PROJECT_ID}}}
+  # Neither is external: Docker creates a missing one, and a new
+  # claude-general starts with the image's skeleton.
+  claude-general:
+    name: ${CLAUDE_GENERAL_VOLUME:-claude-general}
+  claude-memory:
+    name: claude-memory-${DC_PROJECT:-{{PROJECT_ID}}}

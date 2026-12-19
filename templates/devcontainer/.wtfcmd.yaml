@@ -48,6 +48,48 @@
     {{ .ref }}{{ end }}{{ if .dir }} --dir {{ .dir }}{{ end }}{{ if .reapply }}
     --reapply{{ end }}{{ if .no_write_env }} --no-write-env{{ end }}
 
+# ---- general level and auto memory — the two volumes ------------------------
+# Mounted by docker-compose.yml, plugged in at start (post-start 77 and 78).
+# The switch is CLAUDE_GENERAL=rw|ro|off in .env.
+
+- group: general
+  name: status
+  desc: Show the general level - switch, mount, links, git state. Read-only.
+  cmd: claude-general status
+
+- group: general
+  name: mode
+  desc: Show or set CLAUDE_GENERAL (rw, ro, off) in .env. Links follow at the next start, the mount at the next Rebuild Container.
+  args:
+    - name: value
+      desc: rw, ro or off. Empty - show the switch and the real mount.
+      default: ""
+  cmd: claude-general mode{{ if .value }} {{ esc .value }}{{ end }}
+
+- group: general
+  name: commit
+  desc: Commit what changed in the general level (and push it to the mirror).
+  cmd: claude-general commit
+
+- group: general
+  name: restore
+  desc: Bring the general level to the mirror's history (or a clone / bundle).
+  args:
+    - name: source
+      desc: A git clone or bundle. Default - CLAUDE_GENERAL_MIRROR.
+      default: ""
+  cmd: claude-general restore{{ if .source }} {{ esc .source }}{{ end }}
+
+- group: memory
+  name: status
+  desc: Show each repository's auto memory in the volume. Read-only.
+  cmd: claude-memory status
+
+- group: memory
+  name: link
+  desc: Move the current repository's auto memory into the volume.
+  cmd: claude-memory link
+
 # ---- agent-browser — the agent's own Chromium on the host -------------------
 # Off until AGENT_BROWSER_ORIGINS is set (.env, « Agent browser ») and its port
 # opened (firewall/ports.txt). up / down / status / env / handoff run in the

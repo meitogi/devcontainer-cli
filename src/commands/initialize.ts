@@ -30,6 +30,7 @@ import {
 } from '../lib/docker.js'
 import { readEnvFile, setEnvVar, uncommentEnvVar, unsetEnvVar } from '../lib/env-file.js'
 import { readMode, syncProxyEnv } from '../lib/firewall.js'
+import { syncGeneralEnv } from '../lib/general.js'
 import { ESC, Logger } from '../lib/logger.js'
 import { readExtPatchesConfig, type ExtPatchesConfig } from '../lib/machine-config.js'
 import { spawnNotifyDaemon } from '../lib/notify-daemon.js'
@@ -277,6 +278,12 @@ async function runInitialize(context: Context): Promise<number> {
 
 	// === Ext-patches: machine config fills only what the project left empty ==
 	applyExtPatchesConfig({ envFile, logger, dryRun })
+
+	// === General level: the mount follows CLAUDE_GENERAL =====================
+	// Before compose reads .env, like everything above: the two derived
+	// variables are what the volume line interpolates.
+	const generalWarning = syncGeneralEnv(envFile, projectId, dryRun, logger)
+	if (generalWarning !== null) logger.log(`${MARK_WARN} ${generalWarning}`)
 
 	// === Optional rebuild diagnostic (initialize.sh:602-611) =================
 	if (env['DEBUG_REBUILD_CONTEXT'] === '1' && !dryRun) {
