@@ -1277,11 +1277,13 @@ test('notify: --dry-run with the marker shows the extension row and writes nothi
 
 // === The general level's switch ============================================
 
-test('parseGeneralSwitch: the three words, absent, and anything else', () => {
+test('parseGeneralSwitch: classic by default, off an alias, ro / rw, anything else invalid', () => {
 	assert.deepEqual(parseGeneralSwitch('rw'), { value: 'rw' })
 	assert.deepEqual(parseGeneralSwitch(' RO '), { value: 'ro' })
-	assert.deepEqual(parseGeneralSwitch('off'), { value: 'off' })
-	assert.equal(parseGeneralSwitch(undefined), null)
+	assert.deepEqual(parseGeneralSwitch('classic'), { value: 'classic' })
+	assert.deepEqual(parseGeneralSwitch('off'), { value: 'classic' })
+	assert.deepEqual(parseGeneralSwitch(undefined), { value: 'classic' })
+	assert.deepEqual(parseGeneralSwitch(''), { value: 'classic' })
 	assert.deepEqual(parseGeneralSwitch('yes'), { invalid: 'yes' })
 })
 
@@ -1301,36 +1303,44 @@ async function generalRun(seed: string): Promise<{ env: string; out: string; pro
 	}
 }
 
-test('CLAUDE_GENERAL absent: neither derived variable is written, the template defaults apply', async () => {
-	const { env } = await generalRun('DC_PROJECT=fixture-id\n')
-	assert.doesNotMatch(env, /^CLAUDE_GENERAL_/m)
+test('CLAUDE_GENERAL absent (classic): .env is left byte-identical, the template defaults mount nothing', async () => {
+	const seed = 'DC_PROJECT=fixture-id\nOTHER=1\n'
+	const { env } = await generalRun(seed)
+	assert.doesNotMatch(env, /^CLAUDE_GENERAL/m)
+	assert.ok(env.startsWith(seed), 'the seed lines are untouched')
 })
 
-test('CLAUDE_GENERAL=rw and ro set the mount mode and keep the shared volume', async () => {
+test('CLAUDE_GENERAL=ro and rw derive the volume mount, rw alone makes it writable', async () => {
+	const ro = await generalRun('DC_PROJECT=fixture-id\nCLAUDE_GENERAL=ro\nCLAUDE_GENERAL_READ_ONLY=false\n')
+	assert.match(ro.env, /^CLAUDE_GENERAL_MOUNT=volume$/m)
+	assert.doesNotMatch(ro.env, /^CLAUDE_GENERAL_READ_ONLY=/m, 'a stale writable is withdrawn')
 	const rw = await generalRun('DC_PROJECT=fixture-id\nCLAUDE_GENERAL=rw\n')
-	assert.match(rw.env, /^CLAUDE_GENERAL_MODE=rw$/m)
+	assert.match(rw.env, /^CLAUDE_GENERAL_MOUNT=volume$/m)
+	assert.match(rw.env, /^CLAUDE_GENERAL_READ_ONLY=false$/m)
 	assert.doesNotMatch(rw.env, /^CLAUDE_GENERAL_VOLUME=/m)
-	const ro = await generalRun('DC_PROJECT=fixture-id\nCLAUDE_GENERAL=ro\nCLAUDE_GENERAL_MODE=rw\n')
-	assert.match(ro.env, /^CLAUDE_GENERAL_MODE=ro$/m, 'a stale rw is brought back to ro')
+	assert.match(rw.env, /^CLAUDE_GENERAL_MODE=rw$/m, 'the short form of an older compose file follows')
+	assert.match(ro.env, /^CLAUDE_GENERAL_MODE=ro$/m)
 })
 
-test('CLAUDE_GENERAL=off mounts a private stand-in read-only, and rw afterwards gives the shared volume back', async () => {
-	const off = await generalRun('DC_PROJECT=fixture-id\nCLAUDE_GENERAL=off\n')
-	assert.match(off.env, /^CLAUDE_GENERAL_MODE=ro$/m)
-	assert.match(off.env, new RegExp(`^CLAUDE_GENERAL_VOLUME=${generalOffVolume('fixture-id')}$`, 'm'))
-	const back = await generalRun(off.env.replace('CLAUDE_GENERAL=off', 'CLAUDE_GENERAL=rw'))
-	assert.match(back.env, /^CLAUDE_GENERAL_MODE=rw$/m)
-	assert.doesNotMatch(back.env, /^CLAUDE_GENERAL_VOLUME=/m, 'the stand-in name is removed')
+test('classic and off after rw withdraw every derived variable, and the old off\'s stand-in too', async () => {
+	const rw = await generalRun('DC_PROJECT=fixture-id\nCLAUDE_GENERAL=rw\n')
+	for (const word of ['classic', 'off']) {
+		const back = await generalRun(rw.env.replace('CLAUDE_GENERAL=rw', `CLAUDE_GENERAL=${word}`))
+		assert.doesNotMatch(back.env, /^CLAUDE_GENERAL_(MOUNT|READ_ONLY|MODE)=/m, word)
+	}
+	const draft = await generalRun(`DC_PROJECT=fixture-id\nCLAUDE_GENERAL=off\nCLAUDE_GENERAL_MODE=ro\nCLAUDE_GENERAL_VOLUME=${generalOffVolume('fixture-id')}\n`)
+	assert.doesNotMatch(draft.env, /^CLAUDE_GENERAL_(MODE|VOLUME|MOUNT)=/m)
 })
 
-test('a volume name the user chose survives rw and ro', async () => {
-	const { env } = await generalRun('DC_PROJECT=fixture-id\nCLAUDE_GENERAL=rw\nCLAUDE_GENERAL_VOLUME=claude-general-team\n')
-	assert.match(env, /^CLAUDE_GENERAL_VOLUME=claude-general-team$/m)
+test('a volume name the user chose survives rw and classic', async () => {
+	for (const word of ['rw', 'classic']) {
+		const { env } = await generalRun(`DC_PROJECT=fixture-id\nCLAUDE_GENERAL=${word}\nCLAUDE_GENERAL_VOLUME=claude-general-team\n`)
+		assert.match(env, /^CLAUDE_GENERAL_VOLUME=claude-general-team$/m, word)
+	}
 })
 
-test('an unknown CLAUDE_GENERAL is treated as off and said', async () => {
+test('an unknown CLAUDE_GENERAL is read as classic and said', async () => {
 	const { env, out } = await generalRun('DC_PROJECT=fixture-id\nCLAUDE_GENERAL=yes\n')
-	assert.match(env, /^CLAUDE_GENERAL_MODE=ro$/m)
-	assert.match(env, /^CLAUDE_GENERAL_VOLUME=claude-general-off-fixture-id$/m)
-	assert.match(out, /CLAUDE_GENERAL=yes is not rw, ro or off/)
+	assert.doesNotMatch(env, /^CLAUDE_GENERAL_(MOUNT|READ_ONLY)=/m)
+	assert.match(out, /CLAUDE_GENERAL=yes is not classic, ro or rw - read as classic/)
 })

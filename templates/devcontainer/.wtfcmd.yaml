@@ -50,7 +50,7 @@
 
 # ---- general level and auto memory — the two volumes ------------------------
 # Mounted by docker-compose.yml, plugged in at start (post-start 77 and 78).
-# The switch is CLAUDE_GENERAL=rw|ro|off in .env.
+# The switch is CLAUDE_GENERAL=classic|ro|rw in .env (unset = classic: nothing).
 
 - group: general
   name: status
@@ -59,10 +59,10 @@
 
 - group: general
   name: mode
-  desc: Show or set CLAUDE_GENERAL (rw, ro, off) in .env. Links follow at the next start, the mount at the next Rebuild Container.
+  desc: Show or set CLAUDE_GENERAL (classic, ro, rw) in .env. Links follow at the next start, the mount at the next Rebuild Container.
   args:
     - name: value
-      desc: rw, ro or off. Empty - show the switch and the real mount.
+      desc: classic, ro or rw (off = classic). Empty - show the switch and the real mount.
       default: ""
   cmd: claude-general mode{{ if .value }} {{ esc .value }}{{ end }}
 
